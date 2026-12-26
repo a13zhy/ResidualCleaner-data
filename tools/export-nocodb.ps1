@@ -1,8 +1,8 @@
 #requires -version 7
 <#
   从 NocoDB 拉取「残留清理者」的公开数据，生成 GitHub 上的只读快照。
-  只导出三张公开表：评价/论坛、功能应用、主页配置。
-  账号、授权码、封禁、试用、站内信含敏感字段，不在此导出。
+  导出：评价/论坛、功能应用、主页配置，以及客户端要用的站内信、账号花名册、封禁名单。
+  授权码、试用两张表含核销凭据，仍然不导出；找回申请类正文会打码。
 #>
 param(
   [string]$OutDir = (Join-Path $PSScriptRoot '..'),
@@ -72,3 +72,78 @@ Write-Snapshot ([ordered]@{
     count   = @($conf).Count
     rows    = @($conf)
   }) 'config.json'
+
+function Key-Of([string]$name) {
+  if ([string]::IsNullOrWhiteSpace($name)) { return '' }
+  if ($name -eq '*') { return '*' }
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($name.Trim().ToLowerInvariant())
+  $hash = [System.Security.Cryptography.SHA256]::HashData($bytes)
+  return [System.Convert]::ToHexString($hash).ToLowerInvariant()
+}
+
+# 手机号、QQ 这类长数字串在公开快照里打码，避免把用户或作者的联系方式带上公网。
+function Mask-Contact([string]$text) {
+  if ([string]::IsNullOrEmpty($text)) { return $text }
+  return [regex]::Replace($text, '\d{7,}', '［号码已隐藏］')
+}
+
+# 站内信：用户名换成哈希键；找回申请/申诉的正文只留标题，正文打码。
+$mail = Fetch-All 'mijstzc1lr6kjky'
+$mailClean = foreach ($m in $mail) {
+  $o = [ordered]@{}
+  foreach ($p in $m.PSObject.Properties) {
+    switch ($p.Name) {
+      '用户' { $o['用户'] = Key-Of ([string]$p.Value) }
+      '正文' {
+        if (@('找回申请', '申诉') -contains $m.类型) { $o[$p.Name] = '（内容仅管理员可见）' }
+        else { $o[$p.Name] = Mask-Contact ([string]$p.Value) }
+      }
+      default { $o[$p.Name] = $p.Value }
+    }
+  }
+  [pscustomobject]$o
+}
+Write-Snapshot ([ordered]@{
+    updated = $stamp
+    source  = 'nocodb:mijstzc1lr6kjky'
+    count   = @($mailClean).Count
+    rows    = @($mailClean)
+  }) 'mail.json'
+
+# 账号花名册：只给「用户名哈希 + 盐 + 哈希 + 管理员 + 创建时间」，真实用户名不上公网。
+$accounts = Fetch-All 'me73dsi4vhmpdek'
+$accClean = foreach ($a in $accounts) {
+  [pscustomobject][ordered]@{
+    Id       = $a.Id
+    名称哈希 = Key-Of ([string]$a.用户名)
+    盐       = $a.盐
+    哈希     = $a.哈希
+    管理员   = $a.管理员
+    创建时间 = $a.创建时间
+  }
+}
+Write-Snapshot ([ordered]@{
+    updated = $stamp
+    source  = 'nocodb:me73dsi4vhmpdek'
+    count   = @($accClean).Count
+    rows    = @($accClean)
+  }) 'accounts.json'
+
+# 封禁名单：用户名同样换成哈希键。
+$bans = Fetch-All 'mi1cnrf84vzf1bs'
+$banClean = foreach ($b in $bans) {
+  [pscustomobject][ordered]@{
+    Id       = $b.Id
+    用户     = Key-Of ([string]$b.用户)
+    状态     = $b.状态
+    原因     = $b.原因
+    解封时间 = $b.解封时间
+    CreatedAt = $b.CreatedAt
+  }
+}
+Write-Snapshot ([ordered]@{
+    updated = $stamp
+    source  = 'nocodb:mi1cnrf84vzf1bs'
+    count   = @($banClean).Count
+    rows    = @($banClean)
+  }) 'bans.json'
